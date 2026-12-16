@@ -34,8 +34,19 @@ describe('Heuristic bot', () => {
 
   it('rescues its own stone from atari', () => {
     let s = seed(createInitialState(), [['WHITE', 5, 5], ['BLACK', 4, 5], ['BLACK', 6, 5], ['BLACK', 5, 4]]);
-    s = { ...s, activePlayer: 'WHITE' };
+    // Black's pulse is recharging, so extending really does save the stone.
+    s = { ...s, activePlayer: 'WHITE', cyberCooldown: { BLACK: 2, WHITE: 0 } };
     expect(chooseAction(sanitizeStateForPlayer(s, 'WHITE'))).toMatchObject({ layer: 0, x: 5, y: 6 });
+  });
+
+  it('sees that a pulse reply would kill the rescue (Classic: jammed boxed-in stones die at once)', () => {
+    let s = seed(createInitialState(), [['WHITE', 5, 5], ['BLACK', 4, 5], ['BLACK', 6, 5], ['BLACK', 5, 4]]);
+    s = { ...s, activePlayer: 'WHITE' };
+    const ranked = rankActions(sanitizeStateForPlayer(s, 'WHITE'));
+    const rescue = ranked.find((r) => r.action.type === 'PLACE_STONE' && r.action.layer === 0 && !r.action.cloaked && r.action.x === 5 && r.action.y === 6)!;
+    const calm = { ...s, cyberCooldown: { BLACK: 2, WHITE: 0 } };
+    const calmRescue = rankActions(sanitizeStateForPlayer(calm, 'WHITE')).find((r) => r.action.type === 'PLACE_STONE' && r.action.layer === 0 && !r.action.cloaked && r.action.x === 5 && r.action.y === 6)!;
+    expect(rescue.score).toBeLessThan(calmRescue.score - 5);
   });
 
   it('is deterministic for a given seed', () => {
@@ -51,6 +62,38 @@ describe('Heuristic bot', () => {
     const a = chooseAction(view);
     const r = applyAction(s, a);
     expect(r.events.some((e) => e.type === 'STEALTH_REVEALED')).toBe(true);
+  });
+
+  describe('endgame', () => {
+    const walls = (bx: number, wx: number) => {
+      const stones: [Player, number, number][] = [];
+      for (let y = 0; y < 13; y++) stones.push(['BLACK', bx, y], ['WHITE', wx, y]);
+      return seed(createInitialState(), stones);
+    };
+
+    it('claims neutral points instead of passing, even after the opponent passed', () => {
+      // Black wall on column 5, White wall on column 7: column 6 is no-man's-land.
+      const s = { ...walls(5, 7), consecutivePasses: 1 };
+      const a = chooseAction(sanitizeStateForPlayer(s, 'BLACK'));
+      expect(a).toMatchObject({ type: 'PLACE_STONE', layer: 0, x: 6 });
+    });
+
+    it('passes back when the board is settled and it is ahead', () => {
+      // Walls touch: nothing left to gain; Black owns 8 columns to White's 5.
+      const s = { ...walls(7, 8), consecutivePasses: 1 };
+      expect(chooseAction(sanitizeStateForPlayer(s, 'BLACK'))).toEqual({ type: 'PASS' });
+    });
+
+    it('does not fill its own settled territory', () => {
+      const s = walls(7, 8);
+      const a = chooseAction(sanitizeStateForPlayer(s, 'BLACK'));
+      if (a.type === 'PLACE_STONE') expect(a.x).toBeGreaterThan(7);
+    });
+
+    it('does not resign the board early in an open position', () => {
+      const s = seed(createInitialState(), [['BLACK', 3, 3], ['WHITE', 9, 9]]);
+      expect(chooseAction(sanitizeStateForPlayer(s, 'BLACK')).type).toBe('PLACE_STONE');
+    });
   });
 
   for (const ruleset of ['CLASSIC', 'REVISED'] as const) {

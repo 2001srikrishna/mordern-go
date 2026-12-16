@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.engine.json && tsc -p tsconfig.ui.json && tsc -p tsconfig.scripts.json",
-    "simulate": "tsx scripts/simulate.ts"
+    "simulate": "tsx scripts/simulate.ts",
+    "compare": "tsx scripts/compare.ts"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",

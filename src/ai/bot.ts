@@ -33,7 +33,73 @@ export const WEIGHTS = {
   stealthInvasion: 1.5,
   replyCapture: -12, // 2-ply: per stone the opponent can capture in reply
   passThreshold: 1,
+  // Endgame
+  territory: 1, // per point of estimated area gained (0.4x in the opening, 3x once the board settles)
+  squeezeDead: 2, // per liberty taken from an enemy group stranded inside our area
+  overBudget: -6, // pulse/orbital/stealth that eats into the resources needed to close borders
+  lateStealth: -2, // hidden stones are rarely worth double cost once borders are forming
 } as const;
+
+/** Influence a stone projects at Manhattan distance 1..4. */
+const INFLUENCE = [0, 1, 0.45, 0.2, 0.08];
+/** |influence| at or above which an empty point counts as owned. */
+const OWNED = 0.9;
+
+/**
+ * Influence map from `me`'s perspective (+ = mine). Jammed stones project
+ * nothing (they cannot claim territory), but still occupy their point.
+ */
+function influenceMap(ground: GameState['grid'][0], me: Player): Float64Array {
+  const N = ground.length;
+  const map = new Float64Array(N * N);
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const s = ground[y][x];
+      if (!s || s.jammedTurnsRemaining > 0) continue;
+      const sign = s.owner === me ? 1 : -1;
+      for (let dy = -4; dy <= 4; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= N) continue;
+        const rem = 4 - Math.abs(dy);
+        for (let dx = -rem; dx <= rem; dx++) {
+          const xx = x + dx;
+          if (xx < 0 || xx >= N) continue;
+          const d = Math.abs(dx) + Math.abs(dy);
+          if (d > 0) map[yy * N + xx] += sign * INFLUENCE[d];
+        }
+      }
+    }
+  }
+  return map;
+}
+
+interface AreaEstimate {
+  /** Estimated area: my stones + owned empty points, minus the opponent's. */
+  score: number;
+  /** Empty points nobody clearly owns yet (borders still to be closed). */
+  unsettled: number;
+  map: Float64Array;
+}
+
+function estimateArea(ground: GameState['grid'][0], me: Player): AreaEstimate {
+  const N = ground.length;
+  const map = influenceMap(ground, me);
+  let score = 0;
+  let unsettled = 0;
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const s = ground[y][x];
+      if (s) score += s.owner === me ? 1 : -1;
+      else {
+        const v = map[y * N + x];
+        if (v >= OWNED) score++;
+        else if (v <= -OWNED) score--;
+        else unsettled++;
+      }
+    }
+  }
+  return { score, unsettled, map };
+}
 
 type Place = Extract<GameAction, { type: 'PLACE_STONE' }>;
 
@@ -135,6 +201,20 @@ export function rankActions(view: PlayerView, seed = 1): Scored[] {
   }
 
   const region = settledRegions(state);
+
+  // Endgame awareness: how settled is the board, and what do we need to keep in reserve?
+  const areaBefore = estimateArea(ground, me);
+  // Both the influence picture and actual stone density must say the board is settling.
+  let stonesOnBoard = 0;
+  for (const row of ground) for (const c of row) if (c) stonesOnBoard++;
+  const density = stonesOnBoard / (N * N);
+  const settled = 1 - areaBefore.unsettled / (N * N * 0.6);
+  const endgame = Math.min(1, Math.max(0, Math.min(settled, (density - 0.15) / 0.25)));
+  const habitScale = 1 - 0.8 * endgame; // opening/shape habits fade as the board settles
+  // Area counts for little in the opening (tactics decide), and dominates once borders form.
+  const territoryWeight = WEIGHTS.territory * (0.4 + 2.6 * endgame);
+  // Roughly one stone per three unsettled points is needed to close the borders.
+  const reserve = Math.ceil(areaBefore.unsettled / 3);
   const scored: (Scored & { next: GameState })[] = [];
   for (const action of candidates) {
     const r = applyAction(state, action);
@@ -142,6 +222,11 @@ export function rankActions(view: PlayerView, seed = 1): Scored[] {
     const next = r.nextState;
     const cost = (r.events.find((e) => e.type === 'PLACED')?.payload.cost as number) ?? 0;
     let score = costWeight * cost;
+    const areaAfter = estimateArea(next.grid[0], me);
+    score += territoryWeight * (areaAfter.score - areaBefore.score);
+    if (action.layer !== 0 || action.cloaked) {
+      if (myResources - cost < reserve) score += WEIGHTS.overBudget * endgame;
+    }
 
     const captured = r.events
       .filter((e) => e.type === 'CAPTURED' && e.payload.owner === them)
@@ -157,11 +242,17 @@ export function rankActions(view: PlayerView, seed = 1): Scored[] {
         score += WEIGHTS.saveAtari * g.stones.length;
       }
     }
-    // Put enemy groups into atari.
+    // Put enemy groups into atari, and squeeze enemy stones stranded inside our area.
     for (const g of groupsAfter) {
-      if (g.owner !== them || g.liberties.length !== 1) continue;
+      if (g.owner !== them) continue;
       const before = groupOf(groupsBefore, g.stones[0]);
-      if (before && before.liberties.length > 1) score += WEIGHTS.atariEnemy * g.stones.length;
+      if (!before) continue;
+      if (g.liberties.length === 1 && before.liberties.length > 1) score += WEIGHTS.atariEnemy * g.stones.length;
+      const lost = before.liberties.length - g.liberties.length;
+      if (lost > 0 && g.liberties.length <= 3) {
+        const inMyArea = g.stones.every((p) => areaBefore.map[p.y * N + p.x] > 0.6);
+        if (inMyArea) score += WEIGHTS.squeezeDead * lost * (0.5 + endgame);
+      }
     }
 
     score += WEIGHTS.node * (countControlledNodes(next, me) - nodesBefore);
@@ -179,9 +270,9 @@ export function rankActions(view: PlayerView, seed = 1): Scored[] {
       if (owner === me && captured === 0) score += WEIGHTS.ownTerritory;
       else if (owner === them) score += action.cloaked ? 1 : WEIGHTS.enemyTerritory;
       const edge = Math.min(p.x, p.y, N - 1 - p.x, N - 1 - p.y);
-      if (edge === 0) score += WEIGHTS.firstLine;
-      else if (edge === 1 && state.turn < 60) score += WEIGHTS.secondLine;
-      else if (edge === 2 || edge === 3) score += WEIGHTS.thirdFourthLine;
+      if (edge === 0) score += WEIGHTS.firstLine * habitScale;
+      else if (edge === 1 && state.turn < 60) score += WEIGHTS.secondLine * habitScale;
+      else if (edge === 2 || edge === 3) score += WEIGHTS.thirdFourthLine * habitScale;
       let own = 0;
       let foe = 0;
       for (let dy = -2; dy <= 2; dy++) {
@@ -192,8 +283,8 @@ export function rankActions(view: PlayerView, seed = 1): Scored[] {
           else if (s?.owner === them) foe++;
         }
       }
-      score += WEIGHTS.friendly * Math.min(own, 3) + WEIGHTS.contact * Math.min(foe, 4);
-      if (action.cloaked) score += foe > own ? WEIGHTS.stealthInvasion : insurgent ? 0 : -2;
+      score += habitScale * (WEIGHTS.friendly * Math.min(own, 3) + WEIGHTS.contact * Math.min(foe, 4));
+      if (action.cloaked) score += (foe > own ? WEIGHTS.stealthInvasion : insurgent ? 0 : -2) + WEIGHTS.lateStealth * endgame;
       else if (insurgent && foe > own) score -= 1; // insurgents prefer to invade unseen
     } else if (action.layer === 2) {
       // Only worth it when isolating a fresh (not already jammed) stone leaves it
@@ -235,7 +326,8 @@ export function rankActions(view: PlayerView, seed = 1): Scored[] {
 
   // 2-ply: penalise the best few by the opponent's strongest capture in reply.
   for (const c of scored.slice(0, 8)) {
-    c.score += WEIGHTS.replyCapture * bestReplyCapture(c.next, them);
+    const at = c.action.type === 'PLACE_STONE' && c.action.layer === 0 ? { x: c.action.x, y: c.action.y } : null;
+    c.score += WEIGHTS.replyCapture * bestReplyCapture(c.next, them, at);
   }
   scored.sort((a, b) => b.score - a.score);
 
@@ -243,31 +335,51 @@ export function rankActions(view: PlayerView, seed = 1): Scored[] {
   const best = out[0];
   const est = calculateScore(state);
   const opponentPassed = state.consecutivePasses > 0;
+  // Unseen enemy stones could spoil our area at the final count: demand a margin.
+  const margin = Math.max(2, hiddenGuess * 2);
   // Would the game, ended right now, go my way (by what I can see)?
   const winningNow =
     state.mode === 'ASYMMETRIC'
       ? superpowerMeetsObjective(state, est) === (me === 'BLACK')
-      : est[me].total > est[them].total;
+      : est[me].total - est[them].total > margin;
+  // Don't give up the board early: in symmetric play, keep playing until it has filled in.
+  const tooEarly = state.mode === 'SYMMETRIC' && density < 0.3 && myResources >= 3 && !opponentPassed;
   const shouldPass =
     !best ||
-    (opponentPassed && winningNow) ||
-    (best.score < WEIGHTS.passThreshold && (state.mode === 'SYMMETRIC' || winningNow)) ||
+    (opponentPassed && (winningNow || best.score < WEIGHTS.passThreshold)) ||
+    (!tooEarly && best.score < WEIGHTS.passThreshold && (state.mode === 'SYMMETRIC' || winningNow)) ||
     state.turn > N * N * 2;
   const pass: Scored = { action: { type: 'PASS' }, score: 0 };
   return shouldPass ? [pass, ...out] : [...out, pass];
 }
 
-/** Largest number of `attacker`'s enemies it could capture with one ground stone. */
-function bestReplyCapture(state: GameState, attacker: Player): number {
-  const victims = findGroups(state.grid[0]).filter((g) => g.owner !== attacker && g.liberties.length === 1);
-  if (!victims.length) return 0;
+/**
+ * Largest number of `attacker`'s enemies it could capture in one reply: with a
+ * ground stone on a last liberty, or (when its pulse is ready) with a Cyber
+ * pulse around the stone just placed at `near`.
+ */
+function bestReplyCapture(state: GameState, attacker: Player, near: Point | null): number {
   const s: GameState = { ...state, activePlayer: attacker, resources: { ...state.resources, [attacker]: 99 } };
+  const replies: Place[] = [];
+  for (const g of findGroups(state.grid[0])) {
+    if (g.owner !== attacker && g.liberties.length === 1) {
+      replies.push({ type: 'PLACE_STONE', layer: 0, x: g.liberties[0].x, y: g.liberties[0].y });
+    }
+  }
+  if (near && state.cyberCooldown[attacker] === 0) {
+    for (const p of [near, ...neighbors(state.boardSize, near.x, near.y)]) {
+      replies.push({ type: 'PLACE_STONE', layer: 2, x: p.x, y: p.y });
+    }
+  }
   let best = 0;
-  for (const g of victims) {
-    const lib = g.liberties[0];
-    const r = applyAction(s, { type: 'PLACE_STONE', layer: 0, x: lib.x, y: lib.y });
+  for (const a of replies) {
+    const r = applyAction(s, a);
     if (!r.valid) continue;
-    const n = r.events.filter((e) => e.type === 'CAPTURED').reduce((a, e) => a + (e.payload.count as number), 0);
+    let n = r.events.filter((e) => e.type === 'CAPTURED').reduce((acc, e) => acc + (e.payload.count as number), 0);
+    // REVISED: a pulse leaves boxed-in stones doomed rather than captured at once.
+    if (a.layer === 2 && n === 0) {
+      n = findGroups(r.nextState.grid[0]).filter((g) => g.owner !== attacker && g.liberties.length === 0).reduce((acc, g) => acc + g.stones.length, 0) * 0.7;
+    }
     best = Math.max(best, n);
   }
   return best;
