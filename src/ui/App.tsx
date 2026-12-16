@@ -1,30 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { asymmetricControlTarget } from '../engine/constants';
-import { applyAction, calculateScore, computeCost, createInitialState, nodeControllers } from '../engine/engine';
-import type { GameMode, GameState, Player, PlayerView, Point } from '../engine/types';
+import { playBotTurn } from '../ai/runner';
+import { RULES, asymmetricControlTarget } from '../engine/constants';
+import { applyAction, calculateScore, computeCost, createInitialState, nodeControllers, opponent } from '../engine/engine';
+import type { GameMode, GameState, Player, PlayerView, Point, RulesetId } from '../engine/types';
 import { GameServer, type ServerSnapshot, type SubmitError, type VisibleLogEntry } from '../server/GameServer';
 import { Board, type Preview } from './Board';
 import { ERROR_TEXT, TOOLS, coord, describeEvent, factionName, playerName, toolAction, type Tool } from './format';
 
 export interface Settings {
   mode: GameMode;
+  ruleset: RulesetId;
+  opponent: 'HUMAN' | 'BOT';
+  /** Side the human plays against the computer. */
+  humanSide: Player;
   privacy: boolean;
 }
 
 export interface Saved {
-  v: 1;
+  v: 2;
   settings: Settings;
   server: ServerSnapshot;
   curtain: boolean;
 }
 
-const SAVE_KEY = 'modern-go-save-v1';
+const SAVE_KEY = 'modern-go-save-v2';
 
 export function loadLocal(): Saved | null {
   try {
     const raw = localStorage.getItem(SAVE_KEY);
     const s = raw ? (JSON.parse(raw) as Saved) : null;
-    return s && s.v === 1 ? s : null;
+    return s && s.v === 2 ? s : null;
   } catch {
     return null;
   }
@@ -51,7 +56,7 @@ export function App({ initial, onSnapshot }: { initial: Saved | null; onSnapshot
 
   const snapshot = useCallback((): Saved | null => {
     const srv = serverRef.current;
-    return settings && srv ? { v: 1, settings, server: srv.snapshot(), curtain } : null;
+    return settings && srv ? { v: 2, settings, server: srv.snapshot(), curtain } : null;
   }, [settings, curtain]);
 
   useEffect(() => {
@@ -60,7 +65,7 @@ export function App({ initial, onSnapshot }: { initial: Saved | null; onSnapshot
   });
 
   const start = (s: Settings) => {
-    serverRef.current = new GameServer(s.mode);
+    serverRef.current = new GameServer(s.mode, { ruleset: s.ruleset });
     setSettings(s);
     setCurtain(false);
     setGameId((g) => g + 1);
@@ -108,7 +113,10 @@ function Game({ server, settings, curtain, setCurtain, onChange, onQuit, onResta
   const [showFinal, setShowFinal] = useState(true);
   const toastTimer = useRef<number | undefined>(undefined);
 
-  const viewer = server.activePlayer;
+  const vsBot = settings.opponent === 'BOT';
+  const viewer = vsBot ? settings.humanSide : server.activePlayer;
+  const botSide = opponent(settings.humanSide);
+  const myTurn = !vsBot || server.activePlayer === viewer;
   const view = server.view(viewer);
   const tool = tools[viewer];
   const setTool = (t: Tool) => setTools((m) => ({ ...m, [viewer]: t }));
@@ -140,15 +148,26 @@ function Game({ server, settings, curtain, setCurtain, onChange, onQuit, onResta
     }
     setHover(null);
     if (bumped) notify('Bump! A hidden enemy stone was there. Your cost is refunded, but the turn is lost.');
-    if (settings.privacy && !server.isGameOver) {
+    if (settings.privacy && !vsBot && !server.isGameOver) {
       setCurtain(true);
       if (!bumped) setToast(null);
     }
     onChange();
   };
 
+  // Computer opponent: moves through the same server boundary, seeing only its own view.
+  const botThinking = vsBot && !report && server.activePlayer === botSide;
+  useEffect(() => {
+    if (!botThinking) return;
+    const t = window.setTimeout(() => {
+      playBotTurn(server, botSide, 7919 + server.snapshot().log.length);
+      onChange();
+    }, 600);
+    return () => window.clearTimeout(t);
+  }, [botThinking, log.length]);
+
   const pick = (p: Point, touch: boolean) => {
-    if (curtain || report) return;
+    if (curtain || report || !myTurn) return;
     // On touch screens: first tap previews, second tap on the same point confirms.
     if (touch && (!hover || hover.x !== p.x || hover.y !== p.y)) {
       setHover(p);
@@ -169,7 +188,7 @@ function Game({ server, settings, curtain, setCurtain, onChange, onQuit, onResta
   // Hotkeys
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (curtain || report || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (curtain || report || !myTurn || e.metaKey || e.ctrlKey || e.altKey) return;
       if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
       const t = TOOLS.find((t) => t.key === e.key);
       if (t) setTool(t.id);
@@ -180,7 +199,7 @@ function Game({ server, settings, curtain, setCurtain, onChange, onQuit, onResta
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  const preview: Preview | null = hover && !curtain && !report ? { point: hover, tool, ok: check(hover).ok } : null;
+  const preview: Preview | null = hover && !curtain && !report && myTurn ? { point: hover, tool, ok: check(hover).ok } : null;
   const hoverInfo = hover && !report ? check(hover) : null;
 
   // What changed since this viewer last looked: the most recent log entry.
@@ -205,7 +224,9 @@ function Game({ server, settings, curtain, setCurtain, onChange, onQuit, onResta
     <div className="min-h-full flex flex-col">
       <header className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 sm:px-6 py-3">
         <h1 className="text-[28px] sm:text-[34px] font-bold tracking-tight m-0">Modern Go</h1>
-        <span className="muted text-sm">{mode === 'SYMMETRIC' ? 'Symmetric · near-peer' : 'Asymmetric · Superpower vs Insurgent'}</span>
+        <span className="muted text-sm">
+          {mode === 'SYMMETRIC' ? 'Symmetric' : 'Superpower vs Insurgent'} · {RULES[settings.ruleset].name} rules · {vsBot ? `vs computer` : 'pass and play'}
+        </span>
         <div className="ml-auto flex gap-2">
           <button className="px-3 min-h-11 rounded-lg border border-[var(--line)] bg-[var(--panel)] text-sm" onClick={onRestart}>New game</button>
           <button className="px-3 min-h-11 rounded-lg border border-[var(--line)] bg-[var(--panel)] text-sm" onClick={onQuit}>Menu</button>
@@ -221,7 +242,7 @@ function Game({ server, settings, curtain, setCurtain, onChange, onQuit, onResta
             preview={preview}
             lastMove={lastMove}
             flashes={curtain ? [] : flashes.map((f) => ({ ...f }))}
-            interactive={!curtain && !report}
+            interactive={!curtain && !report && myTurn}
             onHover={(p) => setHover(p)}
             onPick={pick}
           />
@@ -238,18 +259,18 @@ function Game({ server, settings, curtain, setCurtain, onChange, onQuit, onResta
             <GameOverPanel report={report} mode={mode} showFinal={showFinal} setShowFinal={setShowFinal} onRestart={onRestart} />
           ) : (
             <>
-              <Players view={view} mode={mode} viewer={viewer} nodes={nodes} hidden={curtain} />
+              <Players view={view} mode={mode} viewer={viewer} nodes={nodes} hidden={curtain} botSide={vsBot ? botSide : null} />
               {!curtain && <Objective view={view} mode={mode} />}
               <Actions
                 view={view} viewer={viewer} tool={tool} setTool={setTool}
                 hoverInfo={hoverInfo} hover={hover}
                 onPass={pass} passArmed={passArmed} opponentPassed={opponentPassed}
-                disabled={curtain}
+                disabled={curtain || !myTurn}
               />
             </>
           )}
           <Log log={log} hidden={curtain} />
-          <Rules />
+          <Rules ruleset={settings.ruleset} />
         </aside>
       </main>
     </div>
@@ -273,7 +294,7 @@ interface PreviewInfo {
  */
 function previewMove(view: PlayerView, viewer: Player, tool: Tool, p: Point): PreviewInfo {
   const action = toolAction(tool, p.x, p.y);
-  const known: GameState = { ...view, positionHashes: [] };
+  const known = knownState(view);
   const cost = computeCost(known, viewer, action);
   const r = applyAction(known, action);
   let note: string | undefined;
@@ -289,6 +310,15 @@ function previewMove(view: PlayerView, viewer: Player, tool: Tool, p: Point): Pr
     }
   }
   return { ok: r.valid, cost, reason: r.error ? ERROR_TEXT[r.error] : undefined, note };
+}
+
+/** The viewer's knowledge as a playable state (hidden treasury → 0; it only affects the opponent). */
+function knownState(view: PlayerView): GameState {
+  return {
+    ...view,
+    resources: { BLACK: view.resources.BLACK ?? 0, WHITE: view.resources.WHITE ?? 0 },
+    positionHashes: [],
+  };
 }
 
 function eventFlashes(entry: VisibleLogEntry) {
@@ -314,7 +344,9 @@ function findLastMove(log: VisibleLogEntry[]): Point | null {
 // Panels
 // ---------------------------------------------------------------------------
 
-function Players({ view, mode, viewer, nodes, hidden }: { view: PlayerView; mode: GameMode; viewer: Player; nodes: (Player | null)[]; hidden: boolean }) {
+function Players({ view, mode, viewer, nodes, hidden, botSide }: {
+  view: PlayerView; mode: GameMode; viewer: Player; nodes: (Player | null)[]; hidden: boolean; botSide: Player | null;
+}) {
   return (
     <div className="grid grid-cols-2 gap-3">
       {(['BLACK', 'WHITE'] as Player[]).map((p) => {
@@ -324,11 +356,15 @@ function Players({ view, mode, viewer, nodes, hidden }: { view: PlayerView; mode
             <div className="flex items-center gap-2">
               <span className={`inline-block w-4 h-4 rounded-full border ${p === 'BLACK' ? 'bg-[#17181b] border-[#17181b]' : 'bg-white border-[#9c978c]'}`} />
               <span className="font-semibold">{playerName(p)}</span>
-              {active && <span className="ml-auto text-xs font-semibold text-[var(--orbital)]">{p === viewer ? 'Your move' : 'To move'}</span>}
+              {active && (
+                <span className="ml-auto text-xs font-semibold text-[var(--orbital)]">
+                  {p === botSide ? 'Thinking…' : p === viewer ? 'Your move' : 'To move'}
+                </span>
+              )}
             </div>
-            <div className="text-xs muted mt-0.5">{factionName(mode, p)}</div>
-            <div className="display text-[34px] font-bold num mt-2">{view.resources[p]}</div>
-            <div className="text-xs muted -mt-0.5">resources</div>
+            <div className="text-xs muted mt-0.5">{factionName(mode, p)}{botSide ? (p === botSide ? ' · computer' : ' · you') : ''}</div>
+            <div className="display text-[34px] font-bold num mt-2">{view.resources[p] ?? '?'}</div>
+            <div className="text-xs muted -mt-0.5">{view.resources[p] === null ? 'resources hidden' : 'resources'}</div>
             <div className="text-sm num mt-2">{view.prisoners[p]} <span className="muted">prisoners</span></div>
             <div className="text-sm num">{nodes.filter((n) => n === p).length} <span className="muted">nodes held</span></div>
           </div>
@@ -339,8 +375,32 @@ function Players({ view, mode, viewer, nodes, hidden }: { view: PlayerView; mode
 }
 
 function Objective({ view, mode }: { view: PlayerView; mode: GameMode }) {
-  const known: GameState = { ...view, positionHashes: [] };
+  const known = knownState(view);
   const score = calculateScore(known);
+  const rules = RULES[view.ruleset];
+  if (mode === 'ASYMMETRIC' && rules.asymmetricWin === 'NODES') {
+    const round = Math.ceil(view.turn / 2);
+    const rounds = Math.ceil((view.maxTurns ?? 0) / 2);
+    const held = nodeControllers(known).filter((n) => n === 'BLACK').length;
+    const need = rules.asymmetricNodesNeeded;
+    return (
+      <div className="panel p-3">
+        <div className="flex items-baseline justify-between">
+          <span className="font-semibold">Superpower objective</span>
+          <span className="text-sm muted num">Round {round} / {rounds}</span>
+        </div>
+        <div className="flex gap-1.5 mt-2" aria-label={`${held} of ${known.resourceNodes.length} nodes held by Black`}>
+          {known.resourceNodes.map((_, i) => (
+            <div key={i} className={`h-4 flex-1 rounded ${i < held ? 'bg-[var(--ink)]' : 'bg-[var(--panel-2)]'} ${i === need - 1 ? 'ring-2 ring-[var(--cyber)]' : ''}`} />
+          ))}
+        </div>
+        <div className="text-sm mt-1.5 num">
+          Black holds <b>{held}</b> of the {need} nodes needed
+          <span className="muted"> · from what you can see</span>
+        </div>
+      </div>
+    );
+  }
   if (mode === 'ASYMMETRIC') {
     const target = asymmetricControlTarget(view.boardSize);
     const round = Math.ceil(view.turn / 2);
@@ -374,7 +434,7 @@ function Objective({ view, mode }: { view: PlayerView; mode: GameMode }) {
         {(['BLACK', 'WHITE'] as Player[]).map((p) => (
           <div key={p}>
             <div><span className="display text-[28px] font-bold">{score[p].total}</span> <span className="text-sm muted">{playerName(p)}</span></div>
-            <div className="text-xs muted">{score[p].territory} area · {score[p].stones} stones · {score[p].prisoners} captured</div>
+            <div className="text-xs muted">{score[p].territory} area · {score[p].stones} stones{rules.scoreIncludesPrisoners ? ` · ${score[p].prisoners} captured` : ''}{score[p].komi ? ` · ${score[p].komi} komi` : ''}</div>
           </div>
         ))}
       </div>
@@ -397,6 +457,7 @@ function Actions(props: {
     cyber: '3',
   };
   const current = TOOLS.find((t) => t.id === tool)!;
+  const cooldown = view.cyberCooldown[viewer];
   return (
     <div className="panel p-3">
       <div className="grid grid-cols-2 gap-2">
@@ -404,13 +465,13 @@ function Actions(props: {
           const on = t.id === tool;
           const accent = t.id === 'orbital' || t.id === 'stealth' ? 'var(--orbital)' : t.id === 'cyber' ? 'var(--cyber)' : 'var(--ink)';
           return (
-            <button key={t.id} disabled={disabled} onClick={() => setTool(t.id)} aria-pressed={on}
+            <button key={t.id} disabled={disabled || (t.id === 'cyber' && cooldown > 0)} onClick={() => setTool(t.id)} aria-pressed={on}
               className={`text-left rounded-xl px-3 py-2 min-h-11 border-2 ${on ? 'bg-[var(--panel-2)]' : 'border-transparent bg-[var(--panel-2)]/50 hover:bg-[var(--panel-2)]'}`}
               style={on ? { borderColor: accent } : undefined}>
               <div className="flex items-center gap-2">
                 <kbd className="text-[11px] font-semibold rounded px-1.5 py-0.5 border border-[var(--line)] muted">{t.key}</kbd>
                 <span className="font-semibold">{t.name}</span>
-                <span className="ml-auto text-sm num muted">{baseCost[t.id]}</span>
+                <span className="ml-auto text-sm num muted">{t.id === 'cyber' && cooldown > 0 ? `in ${cooldown}` : baseCost[t.id]}</span>
               </div>
             </button>
           );
@@ -486,10 +547,13 @@ function GameOverPanel({ report, mode, showFinal, setShowFinal, onRestart }: {
 }) {
   const { winner, score } = report;
   const target = asymmetricControlTarget(report.finalState.boardSize);
+  const rules = RULES[report.finalState.ruleset];
+  const nodesHeld = nodeControllers(report.finalState).filter((n) => n === 'BLACK').length;
   const rows: [string, (p: Player) => number][] = [
     ['Territory', (p) => score[p].territory],
     ['Stones', (p) => score[p].stones],
-    ['Prisoners', (p) => score[p].prisoners],
+    ...(rules.scoreIncludesPrisoners ? [['Prisoners', (p: Player) => score[p].prisoners] as [string, (p: Player) => number]] : []),
+    ...(rules.komi && mode === 'SYMMETRIC' ? [['Komi', (p: Player) => score[p].komi] as [string, (p: Player) => number]] : []),
     ['Total', (p) => score[p].total],
   ];
   return (
@@ -497,8 +561,12 @@ function GameOverPanel({ report, mode, showFinal, setShowFinal, onRestart }: {
       <h2 className="text-[34px] font-bold m-0">{winner === 'DRAW' ? 'Draw' : `${playerName(winner)} wins`}</h2>
       <p className="muted mt-1 mb-3">
         {mode === 'ASYMMETRIC'
-          ? `Black controlled ${score.control.BLACK} of the ${target} intersections needed.`
-          : 'Final area score, all hidden stones revealed.'}
+          ? rules.asymmetricWin === 'AREA_60'
+            ? `Black controlled ${score.control.BLACK} of the ${target} intersections needed.`
+            : `Black held ${nodesHeld} of the ${rules.asymmetricNodesNeeded} nodes needed.`
+          : rules.scoreIncludesPrisoners
+            ? 'Final area score plus prisoners, all hidden stones revealed.'
+            : 'Final area score (prisoners not counted), all hidden stones revealed.'}
       </p>
       {mode === 'SYMMETRIC' && (
         <table className="w-full text-sm num">
@@ -521,7 +589,8 @@ function GameOverPanel({ report, mode, showFinal, setShowFinal, onRestart }: {
   );
 }
 
-function Rules() {
+function Rules({ ruleset }: { ruleset: RulesetId }) {
+  const revised = ruleset === 'REVISED';
   return (
     <details className="panel p-3 text-sm">
       <summary className="font-semibold cursor-pointer min-h-8">How to play</summary>
@@ -529,9 +598,16 @@ function Rules() {
         <li><b>Ground</b> stones capture like Go: a group with no empty neighbours is removed. Area scoring: stones + surrounded empty points + prisoners.</li>
         <li><b>Stealth</b> stones are invisible to your opponent. If they try to play on one, it is revealed, they keep their resources, and they lose the turn.</li>
         <li><b>Orbital</b> units sweep a 3×3 zone: hidden enemy stones there are revealed, no new stealth stones can be placed there, and enemy ground stones there cost +1 unless placed next to one of their own. They burn out after 8 of their owner's turns.</li>
-        <li><b>Cyber pulses</b> jam enemy stones on a point and its 4 neighbours. Jammed stones stand alone for 2 turns: they don't connect, and if boxed in they are captured at once.</li>
-        <li><b>Resource nodes</b> (the diamonds) pay +1 per turn when you sit on one or hold 3 of its 4 sides.</li>
-        <li><b>Asymmetric:</b> the Superpower (Black) must control 60% of the board by round 60; the Insurgent (White) wins by denying that, and cloaks cheaply.</li>
+        {revised ? (
+          <li><b>Cyber pulses</b> jam enemy stones on a point and its 4 neighbours for 2 turns: they stand alone and don't connect. A boxed-in jammed stone dies on its attacker's <i>next</i> move, so its owner gets one turn to free it. A pulse also shoots down enemy satellites it covers. Recharges for 3 of your turns.</li>
+        ) : (
+          <li><b>Cyber pulses</b> jam enemy stones on a point and its 4 neighbours. Jammed stones stand alone for 2 turns: they don't connect, and if boxed in they are captured at once.</li>
+        )}
+        <li><b>Resource nodes</b> (the diamonds) count when you sit on one or hold 3 of its 4 sides. {revised ? 'Every two nodes you hold pay +1 per turn.' : 'Each pays +1 per turn.'}</li>
+        <li><b>Asymmetric:</b> {revised
+          ? 'the Superpower (Black) must hold 3 of the 5 nodes at round 60.'
+          : 'the Superpower (Black) must control 60% of the board by round 60.'} The Insurgent (White) wins by denying that, and cloaks cheaply.</li>
+        {revised && <li><b>Revised rules</b> also hide each side's treasury from the other, score by area alone, and use a simple ko rule.</li>}
         <li>Two passes in a row end the game. Hotkeys: <kbd>1</kbd>–<kbd>4</kbd> choose, <kbd>P</kbd> passes.</li>
       </ul>
     </details>
@@ -555,21 +631,51 @@ function demoState(): GameState {
   return s;
 }
 
+function Segmented<T extends string>({ label, value, options, onChange }: {
+  label: string; value: T; options: { id: T; name: string }[]; onChange: (v: T) => void;
+}) {
+  return (
+    <div>
+      <div className="text-sm font-semibold mb-1.5">{label}</div>
+      <div className="flex rounded-xl bg-[var(--panel-2)] p-1 gap-1" role="radiogroup" aria-label={label}>
+        {options.map((o) => (
+          <button key={o.id} role="radio" aria-checked={value === o.id} onClick={() => onChange(o.id)}
+            className={`flex-1 min-h-11 rounded-lg px-3 text-[15px] font-medium ${value === o.id ? 'bg-[var(--panel)] shadow-sm ring-1 ring-[var(--line)]' : 'muted'}`}>
+            {o.name}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function Setup({ onStart }: { onStart: (s: Settings) => void }) {
   const [mode, setMode] = useState<GameMode>('SYMMETRIC');
+  const [ruleset, setRuleset] = useState<RulesetId>('REVISED');
+  const [opp, setOpp] = useState<'HUMAN' | 'BOT'>('BOT');
+  const [humanSide, setHumanSide] = useState<Player>('BLACK');
   const [privacy, setPrivacy] = useState(true);
   const demo = useMemo(demoState, []);
+  const r = RULES[ruleset];
+  const sr = r.startingResources;
   const modes: { id: GameMode; title: string; text: string }[] = [
-    { id: 'SYMMETRIC', title: 'Symmetric', text: 'Near-peer rivals. 100 resources each, empty board, highest area score wins.' },
-    { id: 'ASYMMETRIC', title: 'Superpower vs Insurgent', text: 'Black starts with 120 resources, 4 stones and a satellite, and must hold 60% of the board by round 60. White starts with 75, cloaks for 1 and ignores orbital taxes.' },
+    { id: 'SYMMETRIC', title: 'Symmetric', text: `Near-peer rivals. ${sr.SYMMETRIC.BLACK} resources each, empty board, highest area score wins${r.komi ? ` (White gets ${r.komi} komi)` : ''}.` },
+    {
+      id: 'ASYMMETRIC',
+      title: 'Superpower vs Insurgent',
+      text: `Black starts with ${sr.ASYMMETRIC.BLACK} resources, 4 stones and a satellite, and must ${
+        r.asymmetricWin === 'AREA_60' ? 'hold 60% of the board' : `hold ${r.asymmetricNodesNeeded} of the 5 nodes`
+      } by round 60. White starts with ${sr.ASYMMETRIC.WHITE}, cloaks for 1 and ignores orbital taxes.`,
+    },
   ];
+  const sideName = (p: Player) => `${playerName(p)}${mode === 'ASYMMETRIC' ? ` (${factionName(mode, p)})` : ''}`;
   return (
     <div className="min-h-full grid lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] gap-6 lg:gap-10 px-4 sm:px-8 py-6 lg:py-10 items-center max-w-[1240px] mx-auto">
       <div className="order-2 lg:order-1 w-full mx-auto" style={{ maxWidth: 'min(100%, calc(100dvh - 60px))' }}>
         <Board state={demo} viewer={null} nodeControl={nodeControllers(demo)} preview={null} lastMove={null}
           flashes={[]} interactive={false} onHover={() => {}} onPick={() => {}} />
       </div>
-      <div className="order-1 lg:order-2 flex flex-col gap-5">
+      <div className="order-1 lg:order-2 flex flex-col gap-4">
         <div>
           <h1 className="text-[44px] sm:text-[52px] font-bold m-0">Modern Go</h1>
           <p className="text-[17px] muted mt-3 mb-0 max-w-[60ch]">
@@ -585,16 +691,28 @@ function Setup({ onStart }: { onStart: (s: Settings) => void }) {
             </button>
           ))}
         </div>
-        <label className="flex items-start gap-3 text-[15px] min-h-11">
-          <input type="checkbox" id="privacy" className="w-5 h-5 mt-0.5" checked={privacy} onChange={(e) => setPrivacy(e.target.checked)} />
-          <span><b>Pass-and-play privacy screen</b><br /><span className="muted text-sm">Covers the board between turns so neither player sees the other's hidden stones.</span></span>
-        </label>
-        <button onClick={() => onStart({ mode, privacy })} className="min-h-12 rounded-xl font-semibold text-white text-[17px] bg-[var(--orbital)] hover:brightness-110">
-          Start local game
+        <div className="grid sm:grid-cols-2 gap-3">
+          <Segmented label="Rules" value={ruleset} onChange={setRuleset}
+            options={[{ id: 'REVISED', name: 'Revised' }, { id: 'CLASSIC', name: 'Classic' }]} />
+          <Segmented label="Opponent" value={opp} onChange={setOpp}
+            options={[{ id: 'BOT', name: 'Computer' }, { id: 'HUMAN', name: 'Friend' }]} />
+        </div>
+        <p className="text-sm muted m-0 -mt-1">{r.summary}</p>
+        {opp === 'BOT' ? (
+          <Segmented label="You play" value={humanSide} onChange={setHumanSide}
+            options={[{ id: 'BLACK', name: sideName('BLACK') }, { id: 'WHITE', name: sideName('WHITE') }]} />
+        ) : (
+          <label className="flex items-start gap-3 text-[15px] min-h-11">
+            <input type="checkbox" id="privacy" className="w-5 h-5 mt-0.5" checked={privacy} onChange={(e) => setPrivacy(e.target.checked)} />
+            <span><b>Pass-and-play privacy screen</b><br /><span className="muted text-sm">Covers the board between turns so neither player sees the other's hidden stones.</span></span>
+          </label>
+        )}
+        <button onClick={() => onStart({ mode, ruleset, opponent: opp, humanSide, privacy })}
+          className="min-h-12 rounded-xl font-semibold text-white text-[17px] bg-[var(--orbital)] hover:brightness-110">
+          {opp === 'BOT' ? 'Play the computer' : 'Start pass-and-play game'}
         </button>
-        <p className="text-sm muted m-0">Two players, one device. The board on the left is a sample position: dashed stones are hidden, the cyan box is an orbital zone, the red ring is a jammed stone.</p>
+        <p className="text-sm muted m-0">The board on the left is a sample position: dashed stones are hidden, the cyan box is an orbital zone, the red ring is a jammed stone.</p>
       </div>
     </div>
   );
 }
-

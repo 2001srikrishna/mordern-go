@@ -1,0 +1,68 @@
+import { describe, expect, it } from 'vitest';
+import { chooseAction, rankActions } from '../src/ai/bot';
+import { playBotTurn } from '../src/ai/runner';
+import { hashGround } from '../src/engine/board';
+import { applyAction, createInitialState, sanitizeStateForPlayer } from '../src/engine/engine';
+import type { GameState, Player } from '../src/engine/types';
+import { GameServer } from '../src/server/GameServer';
+
+const deepCopy = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+function seed(state: GameState, stones: [Player, number, number, boolean?][]): GameState {
+  const s = deepCopy(state);
+  for (const [owner, x, y, cloaked] of stones) {
+    s.grid[0][y][x] = {
+      id: `s-${x}-${y}`, owner, layer: 0, visibility: cloaked ? 'CLOAKED' : 'PUBLIC',
+      jammedTurnsRemaining: 0, ttl: null, placedAtTurn: 0,
+    };
+  }
+  s.positionHashes = [hashGround(s.grid[0])];
+  return s;
+}
+
+describe('Heuristic bot', () => {
+  it('opens with a legal move', () => {
+    const s = createInitialState();
+    const a = chooseAction(sanitizeStateForPlayer(s, 'BLACK'));
+    expect(applyAction(s, a).valid).toBe(true);
+    expect(a.type).toBe('PLACE_STONE');
+  });
+
+  it('captures a stone in atari', () => {
+    const s = seed(createInitialState(), [['WHITE', 5, 5], ['BLACK', 4, 5], ['BLACK', 6, 5], ['BLACK', 5, 4]]);
+    expect(chooseAction(sanitizeStateForPlayer(s, 'BLACK'))).toMatchObject({ layer: 0, x: 5, y: 6 });
+  });
+
+  it('rescues its own stone from atari', () => {
+    let s = seed(createInitialState(), [['WHITE', 5, 5], ['BLACK', 4, 5], ['BLACK', 6, 5], ['BLACK', 5, 4]]);
+    s = { ...s, activePlayer: 'WHITE' };
+    expect(chooseAction(sanitizeStateForPlayer(s, 'WHITE'))).toMatchObject({ layer: 0, x: 5, y: 6 });
+  });
+
+  it('is deterministic for a given seed', () => {
+    const v = sanitizeStateForPlayer(createInitialState(), 'BLACK');
+    expect(rankActions(v, 42).slice(0, 5)).toEqual(rankActions(v, 42).slice(0, 5));
+  });
+
+  it('only knows what its view shows (it can bump into hidden stones)', () => {
+    // A hidden White stone sits on the point Black would capture... from Black's view it is empty.
+    const s = seed(createInitialState(), [['WHITE', 5, 5], ['BLACK', 4, 5], ['BLACK', 6, 5], ['BLACK', 5, 4], ['WHITE', 5, 6, true]]);
+    const view = sanitizeStateForPlayer(s, 'BLACK');
+    expect(view.grid[0][6][5]).toBeNull();
+    const a = chooseAction(view);
+    const r = applyAction(s, a);
+    expect(r.events.some((e) => e.type === 'STEALTH_REVEALED')).toBe(true);
+  });
+
+  for (const ruleset of ['CLASSIC', 'REVISED'] as const) {
+    it(`plays a full ${ruleset} asymmetric game against itself through the server`, () => {
+      const srv = new GameServer('ASYMMETRIC', { ruleset });
+      let n = 0;
+      while (!srv.isGameOver && n < 200) {
+        expect(playBotTurn(srv, srv.activePlayer, n).ok).toBe(true);
+        n++;
+      }
+      expect(srv.isGameOver).toBe(true);
+      expect(srv.gameOver()!.winner).toMatch(/BLACK|WHITE/);
+    }, 30_000);
+  }
+});

@@ -23,8 +23,9 @@ import {
   NODE_SURROUND_THRESHOLD,
   NUM_LAYERS,
   ORBITAL_TTL,
-  STARTING_RESOURCES,
+  RULES,
   DEFAULT_BOARD_SIZE,
+  sideResourceNodes,
   asymmetricControlTarget,
   cornerStarPoints,
   defaultResourceNodes,
@@ -40,6 +41,7 @@ import type {
   MoveResult,
   Player,
   PlayerView,
+  RulesetId,
   ScoreResult,
   Stone,
 } from './types';
@@ -69,6 +71,7 @@ export function cloneState(s: GameState): GameState {
     ...s,
     resources: { ...s.resources },
     prisoners: { ...s.prisoners },
+    cyberCooldown: { ...s.cyberCooldown },
     grid: s.grid.map((layer) => layer.map((row) => row.map((c) => (c ? { ...c } : null)))),
     resourceNodes: s.resourceNodes.map((p) => ({ ...p })),
     positionHashes: [...s.positionHashes],
@@ -143,10 +146,13 @@ export interface InitOptions {
   boardSize?: number;
   maxTurns?: number | null;
   resources?: Partial<Record<Player, number>>;
+  ruleset?: RulesetId;
 }
 
 export function createInitialState(mode: GameMode = 'SYMMETRIC', opts: InitOptions = {}): GameState {
   const boardSize = opts.boardSize ?? DEFAULT_BOARD_SIZE;
+  const ruleset = opts.ruleset ?? 'CLASSIC';
+  const rules = RULES[ruleset];
   if (!Number.isInteger(boardSize) || boardSize < 5) throw new Error('boardSize must be an integer >= 5');
   const grid = emptyGrid(boardSize);
 
@@ -158,18 +164,20 @@ export function createInitialState(mode: GameMode = 'SYMMETRIC', opts: InitOptio
     grid[LAYER_ORBITAL][c][c] = { ...makeStone('BLACK', LAYER_ORBITAL, c, c, 0, false), id: `init-B1-${c}-${c}` };
   }
 
-  const base = STARTING_RESOURCES[mode];
+  const base = rules.startingResources[mode];
   return {
     boardSize,
     mode,
+    ruleset,
     turn: 1,
     maxTurns: opts.maxTurns !== undefined ? opts.maxTurns : mode === 'ASYMMETRIC' ? ASYMMETRIC_MAX_TURNS : null,
     activePlayer: 'BLACK',
     consecutivePasses: 0,
     resources: { BLACK: opts.resources?.BLACK ?? base.BLACK, WHITE: opts.resources?.WHITE ?? base.WHITE },
     prisoners: { BLACK: 0, WHITE: 0 },
+    cyberCooldown: { BLACK: 0, WHITE: 0 },
     grid,
-    resourceNodes: defaultResourceNodes(boardSize),
+    resourceNodes: rules.nodeLayout === 'SIDES' ? sideResourceNodes(boardSize) : defaultResourceNodes(boardSize),
     positionHashes: [hashGround(grid[LAYER_GROUND])],
     isGameOver: false,
     winner: null,
@@ -206,6 +214,9 @@ export function applyAction(state: GameState, action: GameAction): MoveResult {
     const bumpable = layer === LAYER_GROUND && occupant.visibility === 'CLOAKED' && occupant.owner === them;
     if (!bumpable) return invalid(state, 'OCCUPIED');
   }
+
+  const rules = RULES[state.ruleset];
+  if (layer === LAYER_CYBER && state.cyberCooldown[me] > 0) return invalid(state, 'CYBER_COOLDOWN');
 
   // 2. Cost & affordability
   if (cloaked && isInOrbitalZone(state, them, x, y)) return invalid(state, 'CLOAK_DENIED_BY_ORBITAL');
@@ -255,20 +266,43 @@ export function applyAction(state: GameState, action: GameAction): MoveResult {
       }
     }
     next.grid[LAYER_CYBER][y][x] = null; // single-use pulse
+    if (rules.cyberDestroysOrbitals) {
+      for (const p of targets) {
+        const o = next.grid[LAYER_ORBITAL][p.y][p.x];
+        if (o && o.owner === them) {
+          next.grid[LAYER_ORBITAL][p.y][p.x] = null;
+          events.push({ type: 'ORBITAL_DESTROYED', payload: { x: p.x, y: p.y, owner: them } });
+        }
+      }
+    }
+    // +1 because endTurn ticks it down at the end of this same turn.
+    if (rules.cyberCooldown > 0) next.cyberCooldown[me] = rules.cyberCooldown + 1;
   }
 
   // 5. Group & liberty resolution (Layer 0)
   const ground = next.grid[LAYER_GROUND];
-  const captured = captureDead(next, them, events);
+  // REVISED: a pulse never kills on the spot; boxed-in jammed stones die on the
+  // jammer's NEXT placement, giving their owner one turn to respond.
+  const deferCapture = layer === LAYER_CYBER && !rules.cyberCapturesImmediately;
+  const captured = deferCapture ? 0 : captureDead(next, them, events);
   next.prisoners[me] += captured;
 
-  const selfDead = findGroups(ground).some((g) => g.owner === me && g.liberties.length === 0);
-  if (selfDead) return invalid(state, 'SUICIDE_MOVE');
+  // Suicide = the placed stone's own component has no liberties. (Other own
+  // components cannot lose liberties to your own move; in REVISED an own jammed
+  // stone may legitimately sit at 0 liberties awaiting capture.)
+  if (layer === LAYER_GROUND) {
+    const mine = findGroups(ground).find((g) => g.stones.some((p) => p.x === x && p.y === y));
+    if (mine && mine.liberties.length === 0) return invalid(state, 'SUICIDE_MOVE');
+  }
 
-  // 6. Positional superko (only placements that change Layer 0 can repeat a position)
+  // 6. Repetition (only placements that change Layer 0 can repeat a position)
   if (layer === LAYER_GROUND || captured > 0) {
     const h = hashGround(ground);
-    if (next.positionHashes.includes(h)) return invalid(state, 'SUPERKO_VIOLATION');
+    if (rules.ko === 'POSITIONAL_SUPERKO') {
+      if (next.positionHashes.includes(h)) return invalid(state, 'SUPERKO_VIOLATION');
+    } else if (next.positionHashes.length >= 2 && next.positionHashes[next.positionHashes.length - 2] === h) {
+      return invalid(state, 'KO_VIOLATION');
+    }
     next.positionHashes.push(h);
   }
 
@@ -337,11 +371,19 @@ function endTurn(state: GameState, events: GameEvent[]): void {
     }
   }
 
+  if (state.cyberCooldown[me] > 0) state.cyberCooldown[me] -= 1;
+
   // Resource node income.
-  const income = countControlledNodes(state, me) * NODE_INCOME;
+  const held = countControlledNodes(state, me);
+  const income = (RULES[state.ruleset].nodeIncome === 'PER_TWO_NODES' ? Math.floor(held / 2) : held) * NODE_INCOME;
   if (income > 0) {
     state.resources[me] += income;
-    events.push({ type: 'NODE_INCOME', payload: { player: me, amount: income } });
+    events.push({
+      type: 'NODE_INCOME',
+      payload: { player: me, amount: income },
+      // With hidden treasuries, income is private (it would also hint at hidden stones on nodes).
+      ...(RULES[state.ruleset].hideOpponentResources ? { privateTo: me } : {}),
+    });
   }
 
   state.turn += 1;
@@ -382,7 +424,7 @@ function checkGameOver(state: GameState, events: GameEvent[]): void {
   const score = calculateScore(state);
   let winner: Player | 'DRAW';
   if (state.mode === 'ASYMMETRIC') {
-    winner = score.control.BLACK >= asymmetricControlTarget(state.boardSize) ? 'BLACK' : 'WHITE';
+    winner = superpowerMeetsObjective(state, score) ? 'BLACK' : 'WHITE';
   } else {
     winner = score.BLACK.total > score.WHITE.total ? 'BLACK' : score.WHITE.total > score.BLACK.total ? 'WHITE' : 'DRAW';
   }
@@ -392,6 +434,13 @@ function checkGameOver(state: GameState, events: GameEvent[]): void {
     type: 'GAME_OVER',
     payload: { winner, reason: doublePass ? 'DOUBLE_PASS' : 'TURN_LIMIT', score },
   });
+}
+
+/** Whether BLACK (Superpower) currently satisfies the ASYMMETRIC objective. */
+export function superpowerMeetsObjective(state: GameState, score: ScoreResult = calculateScore(state)): boolean {
+  const rules = RULES[state.ruleset];
+  if (rules.asymmetricWin === 'AREA_60') return score.control.BLACK >= asymmetricControlTarget(state.boardSize);
+  return countControlledNodes(state, 'BLACK') >= rules.asymmetricNodesNeeded;
 }
 
 // ---------------------------------------------------------------------------
@@ -408,12 +457,17 @@ export function calculateScore(state: GameState): ScoreResult {
   const territory = computeTerritory(ground);
   const stones: Record<Player, number> = { BLACK: 0, WHITE: 0 };
   for (const row of ground) for (const s of row) if (s) stones[s.owner]++;
-  const mk = (p: Player) => ({
-    territory: territory[p],
-    stones: stones[p],
-    prisoners: state.prisoners[p],
-    total: territory[p] + stones[p] + state.prisoners[p],
-  });
+  const rules = RULES[state.ruleset];
+  const mk = (p: Player) => {
+    const komi = p === 'WHITE' && state.mode === 'SYMMETRIC' ? rules.komi : 0;
+    return {
+      territory: territory[p],
+      stones: stones[p],
+      prisoners: state.prisoners[p],
+      komi,
+      total: territory[p] + stones[p] + (rules.scoreIncludesPrisoners ? state.prisoners[p] : 0) + komi,
+    };
+  };
   return {
     BLACK: mk('BLACK'),
     WHITE: mk('WHITE'),
@@ -439,7 +493,9 @@ export function sanitizeStateForPlayer(state: GameState, viewer: Player): Player
       if (s && s.owner !== viewer && s.visibility === 'CLOAKED') ground[y][x] = null;
     }
   }
-  return { ...c, positionHashes: [], viewer };
+  const resources: Record<Player, number | null> = { ...c.resources };
+  if (RULES[state.ruleset].hideOpponentResources) resources[opponent(viewer)] = null;
+  return { ...c, resources, positionHashes: [], viewer };
 }
 
 /** Drop events that would leak hidden information to `viewer`. */

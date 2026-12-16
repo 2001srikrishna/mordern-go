@@ -38,6 +38,8 @@ export const ERROR_TEXT: Record<SubmitError, string> = {
   CLOAK_DENIED_BY_ORBITAL: 'Enemy orbital overwatch covers that point — stealth is impossible there.',
   SUICIDE_MOVE: 'Suicide: that stone (or its group) would have no liberties.',
   SUPERKO_VIOLATION: 'Superko: that would repeat an earlier board position.',
+  KO_VIOLATION: 'Ko: you cannot retake immediately. Play elsewhere first.',
+  CYBER_COOLDOWN: 'Your cyber pulse is still recharging.',
 };
 
 const LAYER_NAME = ['ground stone', 'orbital', 'cyber pulse'];
@@ -60,6 +62,8 @@ export function describeEvent(e: GameEvent): string | null {
       return `${playerName(p.owner)} stone at ${coord(p.x, p.y)} jammed`;
     case 'ORBITAL_EXPIRED':
       return `${playerName(p.owner)} orbital over ${coord(p.x, p.y)} burned out`;
+    case 'ORBITAL_DESTROYED':
+      return `${playerName(p.owner)} orbital over ${coord(p.x, p.y)} shot down`;
     case 'NODE_INCOME':
       return `${playerName(p.player)} +${p.amount} from resource nodes`;
     case 'PASS':

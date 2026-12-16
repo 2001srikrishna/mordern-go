@@ -1,4 +1,4 @@
-import type { GameMode, Player, Point } from './types';
+import type { GameMode, Player, Point, RulesetId } from './types';
 
 export const DEFAULT_BOARD_SIZE = 13;
 export const NUM_LAYERS = 3;
@@ -66,3 +66,86 @@ export const ORTHOGONAL: readonly Point[] = [
   { x: 0, y: 1 },
   { x: 0, y: -1 },
 ];
+
+/** Resource nodes on the middle of each side + centre (REVISED: off the Superpower's start stones). */
+export function sideResourceNodes(boardSize: number): Point[] {
+  const c = Math.floor(boardSize / 2);
+  const o = starOffset(boardSize);
+  const f = boardSize - 1 - o;
+  return [
+    { x: c, y: o },
+    { x: o, y: c },
+    { x: f, y: c },
+    { x: c, y: f },
+    { x: c, y: c },
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// Rulesets: every balance knob in one place.
+// ---------------------------------------------------------------------------
+
+export interface RuleConfig {
+  name: string;
+  summary: string;
+  startingResources: Record<GameMode, Record<Player, number>>;
+  /** Own turns a player must wait between Cyber pulses (0 = no limit). */
+  cyberCooldown: number;
+  /** CLASSIC: a jammed, boxed-in stone dies the moment it is jammed. REVISED: its owner gets one turn to respond. */
+  cyberCapturesImmediately: boolean;
+  /** A Cyber pulse whose + footprint covers an enemy Orbital destroys it (anti-satellite). */
+  cyberDestroysOrbitals: boolean;
+  /** CLASSIC adds prisoners on top of area score (double counting); REVISED is pure area scoring. */
+  scoreIncludesPrisoners: boolean;
+  /** Repetition rule. Superko leaks hidden stones far more than simple ko. */
+  ko: 'POSITIONAL_SUPERKO' | 'SIMPLE_KO';
+  /** Hide the opponent's resource total (spending reveals cloaked moves otherwise). */
+  hideOpponentResources: boolean;
+  nodeLayout: 'STAR_POINTS' | 'SIDES';
+  /** AREA_60: Black needs 60% of the board. NODES: Black needs to hold N resource nodes at the deadline. */
+  asymmetricWin: 'AREA_60' | 'NODES';
+  asymmetricNodesNeeded: number;
+  /** PER_NODE: +1 per node each turn. PER_TWO_NODES: +1 per two nodes held (keeps budgets meaningful). */
+  nodeIncome: 'PER_NODE' | 'PER_TWO_NODES';
+  /** Points added to White's SYMMETRIC score to offset Black's first move (the .5 rules out draws). */
+  komi: number;
+}
+
+export const RULES: Record<RulesetId, RuleConfig> = {
+  CLASSIC: {
+    name: 'Classic',
+    summary: 'The rules exactly as specified in the handoff.',
+    startingResources: STARTING_RESOURCES,
+    cyberCooldown: 0,
+    cyberCapturesImmediately: true,
+    cyberDestroysOrbitals: false,
+    scoreIncludesPrisoners: true,
+    ko: 'POSITIONAL_SUPERKO',
+    hideOpponentResources: false,
+    nodeLayout: 'STAR_POINTS',
+    asymmetricWin: 'AREA_60',
+    asymmetricNodesNeeded: 0,
+    nodeIncome: 'PER_NODE',
+    komi: 0,
+  },
+  REVISED: {
+    name: 'Revised',
+    summary:
+      'Tighter budgets and slower node income, Cyber on a 3-turn cooldown that no longer kills instantly but can shoot down satellites, pure area scoring with 6.5 komi, simple ko, hidden treasuries, side nodes, and a Superpower objective of holding 3 of 5 nodes.',
+    startingResources: {
+      SYMMETRIC: { BLACK: 50, WHITE: 50 },
+      ASYMMETRIC: { BLACK: 70, WHITE: 45 },
+    },
+    cyberCooldown: 3,
+    cyberCapturesImmediately: false,
+    cyberDestroysOrbitals: true,
+    scoreIncludesPrisoners: false,
+    ko: 'SIMPLE_KO',
+    hideOpponentResources: true,
+    nodeLayout: 'SIDES',
+    asymmetricWin: 'NODES',
+    asymmetricNodesNeeded: 3,
+    nodeIncome: 'PER_TWO_NODES',
+    komi: 6.5,
+  },
+};

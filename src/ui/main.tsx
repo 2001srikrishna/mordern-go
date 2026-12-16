@@ -15,7 +15,7 @@ let getSnapshot: () => Saved | null = () => null;
 hot?.snapshot?.(() => getSnapshot() ?? {});
 
 function boot(data: unknown) {
-  const fromHost = data && (data as Saved).v === 1 ? (data as Saved) : null;
+  const fromHost = data && (data as Saved).v === 2 ? (data as Saved) : null;
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <App initial={fromHost ?? loadLocal()} onSnapshot={(g) => (getSnapshot = g)} />

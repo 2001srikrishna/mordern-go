@@ -6,6 +6,8 @@ export type Layer = 0 | 1 | 2;
 export type Visibility = 'PUBLIC' | 'CLOAKED';
 export type GameMode = 'SYMMETRIC' | 'ASYMMETRIC';
 export type Faction = 'NEAR_PEER' | 'SUPERPOWER' | 'INSURGENT';
+/** CLASSIC = HANDOFF.md as written; REVISED = balance changes (see constants.ts RULES). */
+export type RulesetId = 'CLASSIC' | 'REVISED';
 
 export interface Stone {
   id: string;
@@ -27,6 +29,7 @@ export type GameEventType =
   | 'STEALTH_REVEALED'
   | 'JAMMED'
   | 'ORBITAL_EXPIRED'
+  | 'ORBITAL_DESTROYED'
   | 'NODE_INCOME'
   | 'PASS'
   | 'GAME_OVER';
@@ -44,12 +47,15 @@ export interface GameEvent {
 export interface GameState {
   boardSize: number;
   mode: GameMode;
+  ruleset: RulesetId;
   turn: number; // 1-based ply counter: the number of the ply about to be played
   maxTurns: number | null;
   activePlayer: Player;
   consecutivePasses: number;
   resources: Record<Player, number>;
   prisoners: Record<Player, number>;
+  /** Own turns until a Cyber pulse may be used again (REVISED); 0 = ready. */
+  cyberCooldown: Record<Player, number>;
   // Indexed as [layer][y][x]
   grid: (Stone | null)[][][];
   resourceNodes: { x: number; y: number }[];
@@ -67,7 +73,9 @@ export type MoveError =
   | 'INSUFFICIENT_RESOURCES'
   | 'CLOAK_DENIED_BY_ORBITAL'
   | 'SUICIDE_MOVE'
-  | 'SUPERKO_VIOLATION';
+  | 'CYBER_COOLDOWN'
+  | 'SUPERKO_VIOLATION'
+  | 'KO_VIOLATION';
 
 export interface MoveResult {
   valid: boolean;
@@ -77,15 +85,19 @@ export interface MoveResult {
 }
 
 /** A per-player view of the game with hidden information removed. */
-export interface PlayerView extends Omit<GameState, 'positionHashes'> {
+export interface PlayerView extends Omit<GameState, 'positionHashes' | 'resources'> {
   viewer: Player;
   positionHashes: never[];
+  /** `null` where the ruleset hides the opponent's treasury. */
+  resources: Record<Player, number | null>;
 }
 
 export interface PlayerScore {
   territory: number;
   stones: number;
   prisoners: number;
+  /** Compensation points (White, SYMMETRIC only). */
+  komi: number;
   total: number;
 }
 

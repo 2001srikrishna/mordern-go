@@ -11,5 +11,5 @@
     "lib": ["ES2022"],
     "types": []
   },
-  "include": ["src/engine", "src/server", "tests"]
+  "include": ["src/engine", "src/server", "src/ai", "tests"]
 }

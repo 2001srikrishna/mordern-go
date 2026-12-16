@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.engine.json",
+  "compilerOptions": { "types": ["node"] },
+  "include": ["scripts"]
+}
