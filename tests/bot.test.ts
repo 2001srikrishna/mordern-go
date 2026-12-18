@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { chooseAction, rankActions } from '../src/ai/bot';
+import { chooseAction, influenceMap, rankActions } from '../src/ai/bot';
 import { playBotTurn } from '../src/ai/runner';
 import { hashGround } from '../src/engine/board';
 import { applyAction, createInitialState, sanitizeStateForPlayer } from '../src/engine/engine';
@@ -108,4 +108,26 @@ describe('Heuristic bot', () => {
       expect(srv.gameOver()!.winner).toMatch(/BLACK|WHITE/);
     }, 30_000);
   }
+  describe('area estimate', () => {
+    it('does not project influence through an enemy wall', () => {
+      const base = createInitialState();
+      const N = base.boardSize;
+      const wall: [Player, number, number][] = [];
+      for (let y = 0; y < N; y++) wall.push(['WHITE', 5, y]);
+      const without = influenceMap(seed(base, wall).grid[0], 'BLACK');
+      const withStone = influenceMap(seed(base, [...wall, ['BLACK', 4, 6]]).grid[0], 'BLACK');
+      for (let x = 6; x < N; x++) {
+        for (let y = 0; y < N; y++) expect(withStone[y * N + x]).toBe(without[y * N + x]);
+      }
+      expect(withStone[6 * N + 3]).toBeGreaterThan(without[6 * N + 3]);
+    });
+
+    it('counts a small region walled off by one colour as owned', () => {
+      const base = createInitialState();
+      const N = base.boardSize;
+      const corner: [Player, number, number][] = [['BLACK', 2, 0], ['BLACK', 2, 1], ['BLACK', 2, 2], ['BLACK', 1, 2], ['BLACK', 0, 2]];
+      const map = influenceMap(seed(base, corner).grid[0], 'BLACK');
+      expect(map[0 * N + 0]).toBeGreaterThan(2);
+    });
+  });
 });

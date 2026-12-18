@@ -40,34 +40,119 @@ export const WEIGHTS = {
   lateStealth: -2, // hidden stones are rarely worth double cost once borders are forming
 } as const;
 
-/** Influence a stone projects at Manhattan distance 1..4. */
-const INFLUENCE = [0, 1, 0.45, 0.2, 0.08];
-/** |influence| at or above which an empty point counts as owned. */
-const OWNED = 0.9;
+/** Tunable settings of the area estimate (see scripts/tune-area.ts). */
+export interface AreaParams {
+  /** Influence a stone projects at path distance 1..n (steps through empty points). */
+  influence: number[];
+  /** |influence| at or above which an empty point counts as owned. */
+  owned: number;
+  /** Largest one-colour-bordered empty region (fraction of the board) counted as owned outright. */
+  regionCap: number;
+}
+
+export const AREA_PARAMS: AreaParams = {
+  influence: [0, 1, 0.45, 0.2, 0.08],
+  owned: 0.9,
+  regionCap: 1 / 3,
+};
+
+/** Value written for points inside a region enclosed by one colour. */
+const ENCLOSED = 4;
 
 /**
- * Influence map from `me`'s perspective (+ = mine). Jammed stones project
- * nothing (they cannot claim territory), but still occupy their point.
+ * Wall-aware influence map from `me`'s perspective (+ = mine).
+ *
+ * Each unjammed stone spreads influence outward by breadth-first search, losing
+ * strength with each step. Enemy stones block it — influence cannot leak
+ * through an opposing wall and must find a way around — while the source's own
+ * stones carry it onward, so thick groups dominate the area in front of them.
+ * Jammed stones project nothing and block.
+ *
+ * Then every empty region bordered only by one colour's unjammed stones (and
+ * no larger than a third of the board) is marked as that colour's outright,
+ * however far its interior is from the walls.
  */
-function influenceMap(ground: GameState['grid'][0], me: Player): Float64Array {
+export function influenceMap(ground: GameState['grid'][0], me: Player, params: AreaParams = AREA_PARAMS): Float64Array {
   const N = ground.length;
+  const INFLUENCE = params.influence;
+  const REACH = INFLUENCE.length - 1;
   const map = new Float64Array(N * N);
+  const seen = new Int32Array(N * N); // visit stamp per BFS
+  const queue = new Int32Array(N * N);
+  const dist = new Int8Array(N * N);
+  let stamp = 0;
+
   for (let y = 0; y < N; y++) {
     for (let x = 0; x < N; x++) {
       const s = ground[y][x];
       if (!s || s.jammedTurnsRemaining > 0) continue;
       const sign = s.owner === me ? 1 : -1;
-      for (let dy = -4; dy <= 4; dy++) {
-        const yy = y + dy;
-        if (yy < 0 || yy >= N) continue;
-        const rem = 4 - Math.abs(dy);
-        for (let dx = -rem; dx <= rem; dx++) {
-          const xx = x + dx;
-          if (xx < 0 || xx >= N) continue;
-          const d = Math.abs(dx) + Math.abs(dy);
-          if (d > 0) map[yy * N + xx] += sign * INFLUENCE[d];
+      stamp++;
+      let head = 0;
+      let tail = 0;
+      const origin = y * N + x;
+      seen[origin] = stamp;
+      dist[origin] = 0;
+      queue[tail++] = origin;
+      while (head < tail) {
+        const i = queue[head++];
+        const d = dist[i];
+        if (d === REACH) continue;
+        const cx = i % N;
+        const cy = (i - cx) / N;
+        for (let k = 0; k < 4; k++) {
+          const nx = k === 0 ? cx + 1 : k === 1 ? cx - 1 : cx;
+          const ny = k === 2 ? cy + 1 : k === 3 ? cy - 1 : cy;
+          if (nx < 0 || ny < 0 || nx >= N || ny >= N) continue;
+          const j = ny * N + nx;
+          if (seen[j] === stamp) continue;
+          const occ = ground[ny][nx];
+          // Enemy (and jammed) stones block; the source's own stones carry its influence onward.
+          if (occ && (occ.owner !== s.owner || occ.jammedTurnsRemaining > 0)) continue;
+          seen[j] = stamp;
+          dist[j] = d + 1;
+          if (!occ) map[j] += sign * INFLUENCE[d + 1];
+          queue[tail++] = j;
         }
       }
+    }
+  }
+
+  // Enclosed regions.
+  stamp++;
+  const region: number[] = [];
+  for (let start = 0; start < N * N; start++) {
+    const sx = start % N;
+    const sy = (start - sx) / N;
+    if (ground[sy][sx] || seen[start] === stamp) continue;
+    region.length = 0;
+    let mine = false;
+    let theirs = false;
+    seen[start] = stamp;
+    region.push(start);
+    for (let r = 0; r < region.length; r++) {
+      const i = region[r];
+      const cx = i % N;
+      const cy = (i - cx) / N;
+      for (let k = 0; k < 4; k++) {
+        const nx = k === 0 ? cx + 1 : k === 1 ? cx - 1 : cx;
+        const ny = k === 2 ? cy + 1 : k === 3 ? cy - 1 : cy;
+        if (nx < 0 || ny < 0 || nx >= N || ny >= N) continue;
+        const j = ny * N + nx;
+        const st = ground[ny][nx];
+        if (st) {
+          if (st.jammedTurnsRemaining > 0) continue; // inert wall
+          if (st.owner === me) mine = true;
+          else theirs = true;
+        } else if (seen[j] !== stamp) {
+          seen[j] = stamp;
+          region.push(j);
+        }
+      }
+    }
+    if (mine !== theirs && region.length <= N * N * params.regionCap) {
+      const v = mine ? ENCLOSED : -ENCLOSED;
+      for (const i of region) map[i] = v;
     }
   }
   return map;
@@ -81,9 +166,10 @@ interface AreaEstimate {
   map: Float64Array;
 }
 
-function estimateArea(ground: GameState['grid'][0], me: Player): AreaEstimate {
+export function estimateArea(ground: GameState['grid'][0], me: Player, params: AreaParams = AREA_PARAMS): AreaEstimate {
   const N = ground.length;
-  const map = influenceMap(ground, me);
+  const map = influenceMap(ground, me, params);
+  const OWNED = params.owned;
   let score = 0;
   let unsettled = 0;
   for (let y = 0; y < N; y++) {

@@ -17,6 +17,7 @@ npm run typecheck  # engine/server/AI compile with no DOM or Node libs
 npm run build      # one self-contained dist/index.html
 npm run simulate   # bot-vs-bot balance run: npm run simulate -- 20
 npm run compare    # current bot vs the bot at a git ref: npm run compare -- HEAD~1 10 SYMMETRIC
+npm run tune-area  # grid-search the area estimate against final scores: npm run tune-area -- 16 HEAD
 ```
 
 ## Layout
@@ -26,11 +27,12 @@ npm run compare    # current bot vs the bot at a git ref: npm run compare -- HEA
 | `src/engine/` | Pure, deterministic rules engine: `(state, action) => MoveResult`. No DOM, network or `Math.random`. |
 | `src/engine/constants.ts` | Every balance number, including the `RULES` table for both rulesets. |
 | `src/server/GameServer.ts` | Authoritative host. Owns the full state and hands out only per-player sanitized views and events. |
-| `src/ai/` | Heuristic bot: 1-ply scoring with a 2-ply check against capturing replies (stones and cyber pulses), plus an influence-based area estimate that takes over in the endgame. Plays from its sanitized view only, so it is bound by the same fog of war. |
+| `src/ai/` | Heuristic bot: 1-ply scoring with a 2-ply check against capturing replies (stones and cyber pulses), plus a wall-aware area estimate (influence spreads by flood fill and stops at enemy and jammed stones; small regions enclosed by one colour count as owned) that takes over in the endgame. Plays from its sanitized view only, so it is bound by the same fog of war. |
 | `src/ui/` | React + Tailwind prototype. Talks to the game only through `GameServer`. |
 | `tests/` | Vitest suites. |
 | `scripts/simulate.ts` | Bot-vs-bot simulation across rulesets and modes. |
 | `scripts/compare.ts` | Head-to-head of the current bot against any earlier version, for tuning. |
+| `scripts/tune-area.ts` | Measures how well the area estimate predicts the final score, over a grid of parameters, on positions from a fixed bot version. |
 
 ## Rulesets
 
